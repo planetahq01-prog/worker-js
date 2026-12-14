@@ -10,6 +10,9 @@ const MAX_COVER_BYTES = 3 * 1024 * 1024;
 const MAX_CATALOG_BYTES = 25 * 1024 * 1024;
 const R2_CATALOG_KEY = "catalog/index.json";
 const R2_CATALOG_MODE_KEY = "catalog/mode.json";
+const HOME_CONFIG_KEY = "home/config-v1.json";
+const HOME_CONFIG_MAX_BYTES = 2 * 1024 * 1024;
+let homeConfigMemo = { expiresAt: 0, value: undefined };
 const R2_CATALOG_UPDATE_PREFIX = "catalog/updates/";
 const R2_CATALOG_ROOT_ID = "11JGPcNE-t4R4G8NaefyATXW3cWeu2n8Y";
 const R2_DEMOLIDOR_FOLDER_ID = "18tH5RkW0MWvtqiCaJSQcIG9sb7gfq736";
@@ -440,6 +443,12 @@ export default {
             return handleGgWebhook(request, env);
         }
 
+        if (url.pathname === "/admin/home-config") {
+            const denied = requireAdminToken(request, env);
+            if (denied) return denied;
+            return handleAdminHomeConfig(request, env);
+        }
+
         if (url.pathname === "/admin/catalog") {
             const denied = requireAdminToken(request, env);
             if (denied) return denied;
@@ -491,6 +500,9 @@ export default {
             const denied = requireAdminToken(request, env);
             if (denied) return denied;
             return handleAdminCover(request, url, env);
+        }
+        if (url.searchParams.get("home_config") === "1" && request.method === "GET") {
+            return handleHomeConfigRead(env);
         }
         if (url.searchParams.get("detail_metadata") === "1") {
             return handlePublicDetailMetadata(env, url);
@@ -1248,6 +1260,10 @@ function normalizeFichaTitle(value) {
     return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
         .toLocaleLowerCase("pt-BR").replace(/[^a-z0-9]+/g, " ").trim().replace(/^a\s+/, "");
 }
+function isDuplicateSagaFolder(item) {
+    const isFolder = item?.mimeType === "application/vnd.google-apps.folder" || item?.isFolder === true;
+    return isFolder && normalizeFichaTitle(item.name) === "saga dos x men" && item.id !== R2_SAGA_XMEN_FOLDER_ID;
+}
 async function removeSagaXmenDetailRecordsOnce(env) {
     if (await env.ACCESS_CODES.get(SAGA_XMEN_DETAIL_CLEANUP_MARKER)) return;
     let cursor;
@@ -1477,6 +1493,69 @@ function corsHeaders() {
         "Access-Control-Allow-Headers": "Range, Content-Type, X-Admin-Token",
         "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges"
     };
+}
+
+function cleanHomeConfig(value) {
+    if (!value || typeof value !== "object" || value.version !== 1 || !value.shelves || typeof value.shelves !== "object" || Array.isArray(value.shelves)) throw new Error("Formato inválido: esperado version 1 e shelves.");
+    const allowedShelves = new Set(["todas", "marvel", "dc", "variados"]);
+    const shelves = {};
+    for (const [key, rawShelf] of Object.entries(value.shelves)) {
+        if (!allowedShelves.has(key)) throw new Error(`Estante inválida: ${key}.`);
+        if (!rawShelf || typeof rawShelf !== "object" || !Array.isArray(rawShelf.sections) || rawShelf.sections.length > 100) throw new Error(`Seções inválidas na estante ${key}.`);
+        const ids = new Set();
+        const sections = rawShelf.sections.map((section, index) => {
+            if (!section || typeof section !== "object") throw new Error(`Seção ${index + 1} inválida em ${key}.`);
+            const id = String(section.id || "").trim(), title = String(section.title || "").trim();
+            if (!/^[A-Za-z0-9_-]{1,60}$/.test(id) || ids.has(id)) throw new Error(`ID de seção inválido ou repetido em ${key}.`);
+            if (!title || title.length > 100) throw new Error(`O título da seção ${id} deve ter entre 1 e 100 caracteres.`);
+            if (!Array.isArray(section.itemIds) || section.itemIds.length > 1000) throw new Error(`Lista de itens inválida na seção ${id}.`);
+            const itemIds = [...new Set(section.itemIds.map(String))];
+            if (itemIds.some(itemId => !ID_RE.test(itemId))) throw new Error(`ID de HQ/pasta inválido na seção ${id}.`);
+            ids.add(id);
+            return { id, title, visible: section.visible !== false, itemIds };
+        });
+        shelves[key] = { sections };
+    }
+    return { version: 1, updatedAt: String(value.updatedAt || new Date().toISOString()).slice(0, 40), shelves };
+}
+
+async function handleHomeConfigRead(env) {
+    const json = data => new Response(JSON.stringify(data), { headers: { ...corsHeaders(), "Content-Type": "application/json", "Cache-Control": "public, max-age=60" } });
+    if (homeConfigMemo.value !== undefined && Date.now() < homeConfigMemo.expiresAt) return json({ config: homeConfigMemo.value });
+    try {
+        const object = await env.COMIC_CACHE.get(HOME_CONFIG_KEY);
+        if (!object) { homeConfigMemo = { value: null, expiresAt: Date.now() + 60000 }; return json({ config: null }); }
+        const config = cleanHomeConfig(JSON.parse(await object.text()));
+        homeConfigMemo = { value: config, expiresAt: Date.now() + 60000 };
+        return json({ config });
+    } catch (error) {
+        return new Response(JSON.stringify({ error: "Não foi possível ler a configuração compartilhada da home.", detail: String(error?.message || error).slice(0, 160) }), { status: 500, headers: { ...corsHeaders(), "Content-Type": "application/json", "Cache-Control": "no-store" } });
+    }
+}
+
+async function handleAdminHomeConfig(request, env) {
+    const json = (status, data) => new Response(JSON.stringify(data), { status, headers: { ...corsHeaders(), "Content-Type": "application/json", "Cache-Control": "no-store" } });
+    if (request.method === "GET") {
+        try {
+            const catalog = await getR2Catalog(env);
+            if (!catalog) return json(409, { error: "O índice catalog/index.json não foi encontrado no R2." });
+            const items = catalog.allItems.filter(item => item && ID_RE.test(String(item.id || "")) && typeof item.name === "string" && (item.mimeType === "application/vnd.google-apps.folder" || isReadableComicItem(item))).map(item => ({ id: item.id, name: item.name, mimeType: item.mimeType || "", size: Number(item.size) || 0, parents: Array.isArray(item.parents) ? item.parents.slice(0, 20) : [], modifiedTime: item.modifiedTime || "", thumbnailLink: isAllowedDriveThumbnailUrl(item.thumbnailLink) ? item.thumbnailLink : "" }));
+            let config = null;
+            const savedConfig = await env.COMIC_CACHE.get(HOME_CONFIG_KEY);
+            if (savedConfig) config = cleanHomeConfig(JSON.parse(await savedConfig.text()));
+            return json(200, { items, count: items.length, source: R2_CATALOG_KEY, config });
+        } catch (error) { return json(500, { error: String(error?.message || error).slice(0, 240) }); }
+    }
+    if (request.method !== "POST") return json(405, { error: "Use GET ou POST." });
+    try {
+        const raw = await request.text();
+        if (new TextEncoder().encode(raw).byteLength > HOME_CONFIG_MAX_BYTES) return json(413, { error: "Configuração grande demais (limite de 2 MB)." });
+        const config = cleanHomeConfig(JSON.parse(raw || "{}"));
+        const bytes = new TextEncoder().encode(JSON.stringify(config));
+        await env.COMIC_CACHE.put(HOME_CONFIG_KEY, bytes, { httpMetadata: { contentType: "application/json; charset=utf-8" } });
+        homeConfigMemo = { value: config, expiresAt: Date.now() + 60000 };
+        return json(200, { saved: true, key: HOME_CONFIG_KEY, updatedAt: config.updatedAt });
+    } catch (error) { return json(400, { error: String(error?.message || "Configuração inválida.").slice(0, 240) }); }
 }
 
 function parseRange(rangeHeader) {
@@ -2369,22 +2448,16 @@ async function handleDriveList(url, env, ctx) {
             const merged = new Map();
             for (const item of catalog.allItems) mergeCatalogUpdateIfNewer(merged, item);
             for (const item of await loadCatalogMetadataUpdates(env)) mergeCatalogUpdateIfNewer(merged, item);
-            items = [...merged.values()].filter(item => String(item.name || "").toLocaleLowerCase().includes(needle));
+            items = [...merged.values()].filter(item =>
+                String(item.name || "").toLocaleLowerCase().includes(needle) && !isDuplicateSagaFolder(item)
+            );
         }
     } catch (e) { return json(500, { error: "Falha ao mesclar atualizações incrementais do catálogo: " + String(e) }); }
     if (parentMatch && parentMatch[1] === R2_CATALOG_ROOT_ID) {
-        const sagaName = value => String(value || "")
-            .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-            .toLocaleLowerCase("pt-BR").replace(/[^a-z0-9]+/g, " ").trim()
-            .replace(/^a\s+/, "");
-        const canonicalSagaName = sagaName("A Saga dos X-Men");
         // Drive/R2 may contain an older empty folder with the same display name.
         // Keep the canonical folder ID whose listing is backed by the 36 known
         // warmed volumes; discard only duplicate folder rows, never any files.
-        items = items.filter(item => {
-            const isFolder = item?.mimeType === "application/vnd.google-apps.folder" || item?.isFolder === true;
-            return !isFolder || sagaName(item.name) !== canonicalSagaName || item.id === R2_SAGA_XMEN_FOLDER_ID;
-        });
+        items = items.filter(item => !isDuplicateSagaFolder(item));
     }
     let offset = 0;
     if (pageToken) {
